@@ -6,6 +6,12 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      # init and analyze must stay on the same ref or CodeQL fails. Ungrouped,
+      # Dependabot opens one PR per sub-action and each fails on its own.
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
   - package-ecosystem: pip
     directory: "/tampa_water/app"
     schedule:
