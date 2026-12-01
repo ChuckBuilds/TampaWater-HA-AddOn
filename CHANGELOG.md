@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2
+- **Python 3.15.** The image is now built on `python:3.15-slim-bookworm`
+  (was 3.12). Every dependency still installs from a prebuilt wheel.
+- Dependency floors raised: fastapi 0.143.0, uvicorn 0.54.0, requests 2.34.2,
+  aiohttp 3.14.5, pypdf 6.20.0.
+
 ## 1.0.1
 - **Fix: the add-on would not build.** The Dockerfile declared a build argument
   for its base image, and Supervisor substitutes its own base into that argument
