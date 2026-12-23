@@ -79,10 +79,15 @@ class TampaWaterClient:
         if not self._loc:
             return []
         r = self._s.get(CONSUMPTION.format(loc=self._loc, seq=seq), timeout=30)
-        return parsers.parse_consumption(r.text)
+        r.raise_for_status()
+        rows = parsers.parse_consumption(r.text)
+        if not rows:
+            raise RuntimeError("no consumption rows; refusing to publish undated bills")
+        return rows
 
     def bill_doc_ids(self) -> list[str]:
         r = self._s.get(TRANSACTIONS, timeout=30)
+        r.raise_for_status()
         return sorted(set(re.findall(r"billPrint/retrieve/(\d+)", r.text)))
 
     def bill(self, doc_id: str) -> dict:

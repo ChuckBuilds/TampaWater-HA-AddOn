@@ -57,11 +57,10 @@ def _as_date(s) -> date | None:
 
 
 async def _ha_timezone(session: aiohttp.ClientSession) -> ZoneInfo:
-    try:
-        async with session.get(f"{CORE_REST}/config", headers=_headers()) as r:
-            return ZoneInfo((await r.json()).get("time_zone", "UTC"))
-    except Exception:
-        return ZoneInfo("UTC")
+    # a wrong zone would add a second, offset set of points, so fail.
+    async with session.get(f"{CORE_REST}/config", headers=_headers()) as r:
+        r.raise_for_status()
+        return ZoneInfo((await r.json())["time_zone"])
 
 
 # --------------------------------------------------------------------------- #
@@ -90,14 +89,14 @@ def build_stats(bills: list[dict], tz: ZoneInfo) -> dict[str, list[dict]]:
     """One point per billing period, stamped at the period start."""
     rows = []
     for b in bills:
-        # statistics only need a stable chronological stamp, so a bill with no
-        # read date still charts -- it is only the METER COMPARISON that requires
-        # an exact window and is skipped without one.
-        start = _period_start(b) or _as_date(b.get("bill_date"))
+        # no bill_date fallback. A stamp that later moves leaves an
+        # orphan point in HA and corrupts the running sum.
+        start = _period_start(b)
         if start is None:
             continue
         rows.append((start, b))
-    rows.sort(key=lambda r: r[0])
+    # one bill per period: a reissued bill replaces the old one (newest last)
+    rows = list({d: b for d, b in sorted(rows, key=lambda r: (r[0], r[1].get("bill_date") or ""))}.items())
 
     out: dict[str, list[dict]] = {}
     sums: dict[str, float] = {}
@@ -190,7 +189,7 @@ def sensor_payloads(data: dict) -> list[tuple[str, object, dict]]:
         # HA-side comparison against another water sensor needs in order to sum
         # the right days. Billing periods do not follow calendar months.
         s("sensor.tampa_water_last_bill_usage", last.get("water_gallons"),
-          unit_of_measurement="gal", device_class="water", state_class="total",
+          unit_of_measurement="gal", device_class="water",
           friendly_name="Tampa Water Last Bill Usage",
           ccf=last.get("water_ccf"), service_days=last.get("service_days"),
           period_start=(_period_start(last).isoformat()
@@ -259,7 +258,13 @@ async def configure_water(log) -> bool:
                 return False
             try:
                 await ws.send_json({"id": 1, "type": "energy/get_prefs"})
-                prefs = (await ws.receive_json()).get("result") or {}
+                reply = await ws.receive_json()
+                # "No prefs" is normal on a new install; any other failure would
+                # make the save below wipe the existing Energy sources.
+                if not reply.get("success") and (reply.get("error") or {}).get("code") != "not_found":
+                    log.error("energy get_prefs failed: %s", str(reply.get("error"))[:200])
+                    return False
+                prefs = reply.get("result") or {}
                 sources = prefs.get("energy_sources", [])
                 mine = next((x for x in sources if x.get("type") == "water"
                              and x.get("stat_energy_from") == STAT_WATER), None)
