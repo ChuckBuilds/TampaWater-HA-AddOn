@@ -55,7 +55,10 @@ CACHE_FILE = os.path.join(CACHE_DIR, "bills.json")
 # Home Assistant proxies ingress from the Supervisor's internal network. Only a
 # request that genuinely arrives from there may skip the token -- the header
 # alone proves nothing, since any client can send any header.
-SUPERVISOR_NET = ipaddress.ip_network("172.30.32.0/23")
+# only the ingress proxy, not every add-on on the /23.
+SUPERVISOR_NET = ipaddress.ip_network("172.30.32.2/32")
+MIN_GAP = 15 * 60          # between portal logins
+ERROR_BACKOFF = 6 * 3600   # after a failed poll
 
 
 def _load_cache() -> dict:
@@ -86,6 +89,8 @@ class TampaSession:
         self._lock = asyncio.Lock()
         self._cache: dict = _load_cache()
         self._last_data: dict | None = None
+        self._blocked = ""
+        self._last_try = 0.0
 
     async def fetch_all(self, force: bool = False) -> dict:
         async with self._lock:
@@ -96,23 +101,41 @@ class TampaSession:
                     "no credentials yet - set your City of Tampa portal username "
                     "and password on the add-on's Configuration tab, then restart")
 
+            # never hammer the portal or retry a bad password.
+            if self._blocked:
+                raise ConfigError(self._blocked)
+            if time.time() - self._last_try < MIN_GAP:
+                if self._last_data:
+                    return self._last_data
+                raise ConfigError("tried the portal a few minutes ago; waiting")
+            self._last_try = time.time()
+
             def work():
                 c = tampa_client.TampaWaterClient(user, pw)
                 return c.fetch_all(max_bills=BACKFILL_BILLS)
 
-            got = await asyncio.get_running_loop().run_in_executor(None, work)
+            try:
+                got = await asyncio.get_running_loop().run_in_executor(None, work)
+            except Exception as e:
+                if "login failed" in str(e) or "_csrf" in str(e):
+                    self._blocked = (f"stopped after: {e}. No more sign-in attempts "
+                                     "until the add-on is restarted")
+                raise
 
             new = 0
             for b in got["bills"]:
                 key = b.get("doc_id") or b.get("bill_date")
                 if not key:
                     continue
-                if key not in self._cache or force:
+                old = self._cache.get(key) or {}
+                # keep what an earlier fetch knew (read date) if this one lacks it
+                merged = {**old, **{k: v for k, v in b.items() if v is not None}}
+                if merged != old:
                     new += 1
-                self._cache[key] = b
+                    self._cache[key] = merged
             if new:
                 _save_cache(self._cache)
-                LOG.info("archive: +%d bill(s), %d total", new, len(self._cache))
+                LOG.info("archive: %d new or changed, %d total", new, len(self._cache))
 
             bills = sorted(self._cache.values(),
                            key=lambda b: b.get("bill_date") or "", reverse=True)
@@ -137,16 +160,36 @@ class TampaSession:
 session = TampaSession()
 
 
+async def _post_sensors() -> None:
+    """Re-post from memory, or the archive on disk, so HA restarts and portal
+    outages do not leave the sensors missing."""
+    if not ha_publish.available():
+        return
+    data = session._last_data
+    if not data:
+        data = session.export()
+        data["counts"] = {"bills": len(data["bills"]), "usage_rows": 0,
+                          "archived": data["archived"]}
+    if not data["bills"]:
+        return
+    try:
+        import aiohttp
+        async with aiohttp.ClientSession() as s:
+            await ha_publish.update_sensors(s, data, LOG, quiet=True)
+    except Exception as e:  # noqa: BLE001
+        LOG.warning("could not re-post sensors: %s", e)
+
+
 async def _poll_loop() -> None:
-    last = 0.0
+    next_fetch = 0.0
     water_configured = False
     warned = False
     while True:
-        try:
-            now = time.time()
-            if session._last_data is None or (now - last) >= POLL_INTERVAL:
+        if time.time() < next_fetch:
+            await _post_sensors()
+        else:
+            try:
                 data = await session.fetch_all()
-                last = now
                 if ha_publish.available():
                     await ha_publish.publish(data, LOG)
                     if SETUP_WATER and not water_configured:
@@ -154,23 +197,24 @@ async def _poll_loop() -> None:
                 else:
                     LOG.info("refreshed (%d bills); HA publish skipped "
                              "(no SUPERVISOR_TOKEN)", data["counts"]["archived"])
-            elif ha_publish.available() and session._last_data:
-                import aiohttp
-                async with aiohttp.ClientSession() as s:
-                    await ha_publish.update_sensors(s, session._last_data, LOG, quiet=True)
-        except ConfigError as e:
-            # The expected state of a fresh install. A stack trace every cycle
-            # would read as a crash; say what to do instead, and only once.
-            if not warned:
-                LOG.warning("%s", e)
-                warned = True
-        except Exception as e:  # noqa: BLE001
-            msg = str(e)
-            if "login failed" in msg or "_csrf" in msg:
-                # a wrong password or a changed login flow: actionable, not a bug
-                LOG.error("could not sign in to the City of Tampa portal: %s", msg)
-            else:
-                LOG.exception("poll cycle failed")
+                next_fetch = time.time() + POLL_INTERVAL
+            except ConfigError as e:
+                # The expected state of a fresh install. A stack trace every cycle
+                # would read as a crash; say what to do instead, and only once.
+                if not warned:
+                    LOG.warning("%s", e)
+                    warned = True
+                next_fetch = time.time() + SENSOR_REFRESH
+                await _post_sensors()
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)
+                if "login failed" in msg or "_csrf" in msg:
+                    # a wrong password or a changed login flow: actionable, not a bug
+                    LOG.error("could not sign in to the City of Tampa portal: %s", msg)
+                else:
+                    LOG.exception("poll cycle failed")
+                next_fetch = time.time() + ERROR_BACKOFF
+                await _post_sensors()
         await asyncio.sleep(SENSOR_REFRESH)
 
 
@@ -192,9 +236,8 @@ try:
                   docs_url=None, redoc_url=None, openapi_url=None)
 
     if not TOKEN:
-        LOG.warning("no auth_token set: if you publish the API port in the add-on's "
-                    "Network tab, ANY device on your LAN can read your billing "
-                    "archive. Ingress (the sidebar panel) is unaffected.")
+        LOG.info("no auth_token set: the data API answers only Home Assistant "
+                 "ingress (the sidebar panel)")
 
     _UI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webui.html")
 
@@ -208,13 +251,12 @@ try:
             return False
 
     def _auth(request: Request, x_auth_token: str | None = Header(default=None)) -> None:
-        """Require the token when one is set. Ingress is proven by the source
+        """Ingress or the token; with no token set, ingress only. Ingress is proven by the source
         address; the X-Ingress-Path header alone is forgeable and is not trusted."""
-        if not TOKEN:
+        ingress = request.headers.get("X-Ingress-Path") is not None
+        if _from_supervisor(request) and (ingress or not TOKEN):
             return
-        if request.headers.get("X-Ingress-Path") is not None and _from_supervisor(request):
-            return
-        if not x_auth_token or not secrets.compare_digest(x_auth_token, TOKEN):
+        if not TOKEN or not x_auth_token or not secrets.compare_digest(x_auth_token, TOKEN):
             raise HTTPException(status_code=401, detail="bad or missing X-Auth-Token")
 
     @app.get("/", response_class=HTMLResponse)
