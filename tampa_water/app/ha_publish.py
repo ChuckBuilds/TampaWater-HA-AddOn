@@ -121,7 +121,8 @@ def build_stats(bills: list[dict], tz: ZoneInfo) -> dict[str, list[dict]]:
 
 
 def _metadata(stat_id: str, name: str, unit: str) -> dict:
-    return {"has_mean": False, "has_sum": True, "name": name,
+    return {"has_mean": False, "has_sum": True, "name": name, "mean_type": 0,
+            "unit_class": "volume" if stat_id == STAT_WATER else None,
             "source": "tampa_water", "statistic_id": stat_id,
             "unit_of_measurement": unit}
 

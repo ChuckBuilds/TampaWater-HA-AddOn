@@ -160,16 +160,36 @@ class TampaSession:
 session = TampaSession()
 
 
+async def _post_sensors() -> None:
+    """Re-post from memory, or the archive on disk, so HA restarts and portal
+    outages do not leave the sensors missing."""
+    if not ha_publish.available():
+        return
+    data = session._last_data
+    if not data:
+        data = session.export()
+        data["counts"] = {"bills": len(data["bills"]), "usage_rows": 0,
+                          "archived": data["archived"]}
+    if not data["bills"]:
+        return
+    try:
+        import aiohttp
+        async with aiohttp.ClientSession() as s:
+            await ha_publish.update_sensors(s, data, LOG, quiet=True)
+    except Exception as e:  # noqa: BLE001
+        LOG.warning("could not re-post sensors: %s", e)
+
+
 async def _poll_loop() -> None:
-    last = 0.0
+    next_fetch = 0.0
     water_configured = False
     warned = False
     while True:
-        try:
-            now = time.time()
-            if session._last_data is None or (now - last) >= POLL_INTERVAL:
+        if time.time() < next_fetch:
+            await _post_sensors()
+        else:
+            try:
                 data = await session.fetch_all()
-                last = now
                 if ha_publish.available():
                     await ha_publish.publish(data, LOG)
                     if SETUP_WATER and not water_configured:
@@ -177,25 +197,24 @@ async def _poll_loop() -> None:
                 else:
                     LOG.info("refreshed (%d bills); HA publish skipped "
                              "(no SUPERVISOR_TOKEN)", data["counts"]["archived"])
-            elif ha_publish.available() and session._last_data:
-                import aiohttp
-                async with aiohttp.ClientSession() as s:
-                    await ha_publish.update_sensors(s, session._last_data, LOG, quiet=True)
-        except ConfigError as e:
-            # The expected state of a fresh install. A stack trace every cycle
-            # would read as a crash; say what to do instead, and only once.
-            if not warned:
-                LOG.warning("%s", e)
-                warned = True
-        except Exception as e:  # noqa: BLE001
-            msg = str(e)
-            if "login failed" in msg or "_csrf" in msg:
-                # a wrong password or a changed login flow: actionable, not a bug
-                LOG.error("could not sign in to the City of Tampa portal: %s", msg)
-            else:
-                LOG.exception("poll cycle failed")
-            await asyncio.sleep(ERROR_BACKOFF)
-            continue
+                next_fetch = time.time() + POLL_INTERVAL
+            except ConfigError as e:
+                # The expected state of a fresh install. A stack trace every cycle
+                # would read as a crash; say what to do instead, and only once.
+                if not warned:
+                    LOG.warning("%s", e)
+                    warned = True
+                next_fetch = time.time() + SENSOR_REFRESH
+                await _post_sensors()
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)
+                if "login failed" in msg or "_csrf" in msg:
+                    # a wrong password or a changed login flow: actionable, not a bug
+                    LOG.error("could not sign in to the City of Tampa portal: %s", msg)
+                else:
+                    LOG.exception("poll cycle failed")
+                next_fetch = time.time() + ERROR_BACKOFF
+                await _post_sensors()
         await asyncio.sleep(SENSOR_REFRESH)
 
 
